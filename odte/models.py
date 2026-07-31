@@ -38,6 +38,7 @@ class Quote:
     volume: float = 0.0
     day_high: float | None = None
     day_low: float | None = None
+    asof: datetime | None = None
 
 
 class Regime(str, Enum):

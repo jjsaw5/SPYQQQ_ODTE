@@ -28,7 +28,7 @@ import requests
 
 from .brokers import parse_historicals, parse_quotes
 from .config import DEFAULT_CONFIG, MARKET_TZ, StrategyConfig
-from .fmp import FMPClient, FMPError
+from .fmp import FMPClient, FMPError, quotes_are_stale, quotes_from_bars
 from .levels import build_levels
 from .models import Decision, Session, Signal
 from .regime import required_symbols, score_regime
@@ -73,6 +73,10 @@ def build_signal(
     client = FMPClient()
 
     quotes = client.batch_quotes(required_symbols())
+    if quotes_are_stale(quotes, session_day):
+        # Pre-open the quote feed still shows yesterday's close, which would
+        # score yesterday's tape as today's regime.
+        quotes = quotes_from_bars(client, required_symbols(), session_day) or quotes
     regime = score_regime(quotes, config.regime)
 
     history = client.intraday_bars(
@@ -320,7 +324,16 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "regime":
-            quotes = FMPClient().batch_quotes(required_symbols())
+            client = FMPClient()
+            quotes = client.batch_quotes(required_symbols())
+            source = "live quotes"
+            if quotes_are_stale(quotes, now.date()):
+                derived = quotes_from_bars(client, required_symbols(), now.date())
+                if derived:
+                    quotes, source = (
+                        derived,
+                        "premarket bars (quote feed not ticking yet)",
+                    )
             regime = score_regime(quotes, config.regime)
             if args.json:
                 print(
@@ -329,12 +342,14 @@ def main(argv: list[str] | None = None) -> int:
                             "regime": regime.regime.value,
                             "score": round(regime.score, 3),
                             "detail": regime.detail,
+                            "source": source,
                         },
                         indent=2,
                     )
                 )
             else:
-                print(f"\n  {BOLD}{regime.regime.value}{RESET}  {regime.detail}\n")
+                print(f"\n  {BOLD}{regime.regime.value}{RESET}  {regime.detail}")
+                print(f"  {DIM}source: {source}{RESET}\n")
             return 0
 
         if args.command == "migrate":

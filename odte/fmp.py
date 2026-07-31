@@ -13,7 +13,7 @@ bars -- a 1-minute request returns exactly 390 bars per session, 09:30 to
 from __future__ import annotations
 
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 
 import requests
 
@@ -130,12 +130,22 @@ class FMPClient:
                 volume=float(row.get("volume") or 0),
                 day_high=_opt_float(row.get("dayHigh")),
                 day_low=_opt_float(row.get("dayLow")),
+                asof=_quote_time(row.get("timestamp")),
             )
         return quotes
 
 
 def _opt_float(value) -> float | None:
     return None if value is None else float(value)
+
+
+def _quote_time(value) -> datetime | None:
+    if value in (None, ""):
+        return None
+    try:
+        return datetime.fromtimestamp(int(value), tz=timezone.utc).astimezone(MARKET_TZ)
+    except (TypeError, ValueError, OSError):
+        return None
 
 
 def _session_for(clock: str) -> Session:
@@ -150,3 +160,53 @@ def _session_for(clock: str) -> Session:
     if clock < "16:00:00":
         return Session.REGULAR
     return Session.POST
+
+
+def quotes_from_bars(
+    client: "FMPClient",
+    symbols: list[str],
+    day: date,
+    interval: str = "5min",
+) -> dict[str, Quote]:
+    """Build quotes from bars instead of the quote endpoint.
+
+    FMP's `batch-quote` does not tick before the opening bell: pre-open it
+    replays the prior session's close, so `changePercentage` is *yesterday's
+    full-day move*. Reading the regime from it at 08:41 reports yesterday's
+    tape as though it were live -- which is exactly the stale-data-as-live
+    failure the gates exist to avoid.
+
+    This derives the day change from the last extended-hours bar against the
+    previous session's closing bar, so a premarket regime reflects premarket.
+    It costs one request per symbol, so it is reserved for pre-open use
+    rather than the intraday loop.
+    """
+    out: dict[str, Quote] = {}
+    for symbol in symbols:
+        bars = client.intraday_bars(
+            symbol, interval=interval, day=day, lookback_days=4, extended=True
+        )
+        current = [b for b in bars if b.ts.date() == day]
+        prior = [b for b in bars if b.ts.date() < day and b.session == Session.REGULAR]
+        if not current or not prior:
+            continue
+        prev_close = prior[-1].close
+        last = current[-1]
+        if prev_close <= 0:
+            continue
+        out[symbol] = Quote(
+            symbol=symbol,
+            price=last.close,
+            prev_close=prev_close,
+            change_pct=(last.close - prev_close) / prev_close * 100,
+            asof=last.ts,
+        )
+    return out
+
+
+def quotes_are_stale(quotes: dict[str, Quote], day: date) -> bool:
+    """True when the quote feed has not started ticking for `day` yet."""
+    stamps = [q.asof for q in quotes.values() if q.asof is not None]
+    if not stamps:
+        return False
+    return max(stamps).date() < day

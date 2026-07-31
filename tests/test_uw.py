@@ -185,3 +185,37 @@ def test_load_degrades_gracefully_when_the_api_fails(monkeypatch):
     assert context.available is False
     assert context.bias == 0.0
     assert "uw unavailable" in context.detail
+
+
+# --- quote staleness (regression: pre-open regime read) -------------------
+
+from datetime import date, datetime  # noqa: E402
+
+from odte.config import MARKET_TZ  # noqa: E402
+from odte.fmp import quotes_are_stale  # noqa: E402
+from odte.models import Quote  # noqa: E402
+
+
+def _q(symbol, asof):
+    return Quote(symbol=symbol, price=1.0, prev_close=1.0, change_pct=0.0, asof=asof)
+
+
+def test_quotes_from_the_prior_close_are_stale():
+    """FMP replays yesterday's close pre-open; that is not today's regime."""
+    yesterday = datetime(2026, 7, 30, 16, 0, tzinfo=MARKET_TZ)
+    quotes = {"SPY": _q("SPY", yesterday), "QQQ": _q("QQQ", yesterday)}
+    assert quotes_are_stale(quotes, date(2026, 7, 31))
+
+
+def test_quotes_ticking_today_are_not_stale():
+    now = datetime(2026, 7, 31, 10, 0, tzinfo=MARKET_TZ)
+    assert not quotes_are_stale({"SPY": _q("SPY", now)}, date(2026, 7, 31))
+
+
+def test_missing_timestamps_are_not_treated_as_stale():
+    """No timestamp means no evidence either way; do not trigger fallback."""
+    assert not quotes_are_stale({"SPY": _q("SPY", None)}, date(2026, 7, 31))
+
+
+def test_empty_quotes_are_not_stale():
+    assert not quotes_are_stale({}, date(2026, 7, 31))
